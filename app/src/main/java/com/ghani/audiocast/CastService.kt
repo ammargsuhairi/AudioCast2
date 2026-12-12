@@ -94,6 +94,7 @@ class CastService : Service() {
 
     override fun onDestroy() {
         running = false
+        io.shutdownNow()
         NowPlaying.onChange = null
         closePc()
         server?.stop()
@@ -165,26 +166,39 @@ class CastService : Service() {
         return r
     }
 
+    private var capFailAt = 0L
+
     private fun fillFromPlayback(buf: ByteBuffer, ch: Int, rate: Int, bytes: Int) {
-        val r = rec ?: makeRecord(rate, ch).also { rec = it }
-        if (scratch.size < bytes) scratch = ByteArray(bytes)
-        val n = maxOf(r.read(scratch, 0, bytes), 0)
-        if (n < bytes) java.util.Arrays.fill(scratch, n, bytes, 0)
-        buf.position(0)
-        buf.put(scratch, 0, bytes)
+        try {
+            val now = System.currentTimeMillis()
+            if (rec == null && now - capFailAt < 2000) throw IllegalStateException("menunggu coba lagi")
+            val r = rec ?: makeRecord(rate, ch).also { rec = it }
+            if (scratch.size < bytes) scratch = ByteArray(bytes)
+            val n = maxOf(r.read(scratch, 0, bytes), 0)
+            if (n < bytes) java.util.Arrays.fill(scratch, n, bytes, 0)
+            buf.position(0)
+            buf.put(scratch, 0, bytes)
+        } catch (e: Exception) {
+            // Jangan sampai exception di thread audio WebRTC mematikan aplikasi: kirim hening dan lapor.
+            if (rec == null && System.currentTimeMillis() - capFailAt >= 2000) {
+                capFailAt = System.currentTimeMillis()
+                dbg("capture gagal: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            try { buf.position(0); for (i in 0 until bytes) buf.put(i, 0) } catch (_: Exception) {}
+        }
     }
 
     private fun startPeer() {
         closePc()
-        val f = factory ?: return
+        val f = factory ?: run { dbg("factory null"); return }
         val cfg = PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
         val p = f.createPeerConnection(cfg, object : PeerConnection.Observer {
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
-            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {}
+            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) { dbg("android ice: $s") }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
-            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {}
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) { dbg("android gathering: $s") }
             override fun onIceCandidate(c: IceCandidate) {
                 send(JSONObject().put("t", "ice").put("c", JSONObject()
                     .put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex)))
@@ -194,7 +208,7 @@ class CastService : Service() {
             override fun onRemoveStream(s: MediaStream?) {}
             override fun onDataChannel(d: DataChannel?) {}
             override fun onRenegotiationNeeded() {}
-        }) ?: return
+        }) ?: run { dbg("createPeerConnection gagal"); return }
         val cons = MediaConstraints().apply {
             listOf("googEchoCancellation", "googAutoGainControl", "googNoiseSuppression", "googHighpassFilter")
                 .forEach { mandatory.add(MediaConstraints.KeyValuePair(it, "false")) }
@@ -205,9 +219,12 @@ class CastService : Service() {
         pc = p
         p.createOffer(object : Sdp() {
             override fun onCreateSuccess(d: SessionDescription) {
-                p.setLocalDescription(Sdp(), d)
+                p.setLocalDescription(object : Sdp() {
+                    override fun onSetFailure(e: String?) { dbg("setLocal gagal: $e") }
+                }, d)
                 send(JSONObject().put("t", "offer").put("sdp", d.description))
             }
+            override fun onCreateFailure(e: String?) { dbg("createOffer gagal: $e") }
         }, MediaConstraints())
     }
 
@@ -223,8 +240,10 @@ class CastService : Service() {
 
     private fun onSignal(m: JSONObject) {
         when (m.getString("t")) {
-            "hello" -> startPeer()
-            "answer" -> pc?.setRemoteDescription(Sdp(), SessionDescription(SessionDescription.Type.ANSWER, m.getString("sdp")))
+            "hello" -> { dbg("hello diterima"); startPeer() }
+            "answer" -> pc?.setRemoteDescription(object : Sdp() {
+                override fun onSetFailure(e: String?) { dbg("setRemote gagal: $e") }
+            }, SessionDescription(SessionDescription.Type.ANSWER, m.getString("sdp")))
             "ice" -> m.getJSONObject("c").let {
                 pc?.addIceCandidate(IceCandidate(it.optString("sdpMid"), it.optInt("sdpMLineIndex"), it.getString("candidate")))
             }
@@ -232,8 +251,15 @@ class CastService : Service() {
         }
     }
 
+    private fun dbg(msg: String) = send(JSONObject().put("t", "dbg").put("m", msg))
+
+    private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    // Socket tidak boleh ditulis dari main thread (NetworkOnMainThreadException), jadi semua kiriman lewat satu thread khusus.
     private fun send(o: JSONObject) {
-        try { client?.send(o.toString()) } catch (_: IOException) {}
+        val c = client ?: return
+        val txt = o.toString()
+        try { io.execute { try { c.send(txt) } catch (_: Exception) {} } } catch (_: Exception) {}
     }
 
     // ---------- HTTP + signaling ----------
@@ -258,7 +284,7 @@ class CastService : Service() {
             if (client === this) { client = null; closePc() }
         }
         override fun onMessage(m: WebSocketFrame) {
-            try { onSignal(JSONObject(m.textPayload)) } catch (_: Exception) {}
+            try { onSignal(JSONObject(m.textPayload)) } catch (e: Exception) { dbg("error: ${e.javaClass.simpleName}: ${e.message}") }
         }
         override fun onPong(p: WebSocketFrame?) {}
         override fun onException(e: IOException?) {}
