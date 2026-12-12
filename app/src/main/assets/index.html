@@ -34,6 +34,7 @@ button:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
 .dot.ok{background:var(--accent)}
 .dot.bad{background:#e0866f}
 #lat{margin-left:auto;font-variant-numeric:tabular-nums}
+#dbg{margin-top:10px;font:11px/1.4 ui-monospace,Menlo,monospace;color:var(--dim);opacity:.75;max-height:7.2em;overflow:hidden;white-space:pre-wrap;word-break:break-all}
 @media (prefers-reduced-motion:reduce){.bg{transition:none}}
 </style>
 </head>
@@ -53,6 +54,7 @@ button:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
   </div>
   <button id="btn" disabled>Dengarkan</button>
   <div class="status"><i class="dot" id="dot"></i><span id="st"></span><span id="lat" title="Perkiraan tunda di sisi penerima"></span></div>
+  <pre id="dbg"></pre>
 </main>
 <audio id="audio" playsinline></audio>
 <script>
@@ -60,7 +62,9 @@ const $=s=>document.querySelector(s);
 const audio=$('#audio'),btn=$('#btn'),dot=$('#dot'),stText=$('#st'),lat=$('#lat');
 const T=$('#title'),A=$('#artist'),S=$('#src'),img=$('#img'),ph=$('#ph'),fill=$('#fill'),tc=$('#tc'),td=$('#td'),bar=$('#bar'),times=$('#times');
 const bgs=[$('#bg0'),$('#bg1')];
-let ws,pc,stream,want=false,meta=null,state='offline',statsT,flip=0,msKey='';
+let ws,pc,stream,want=false,meta=null,state='offline',statsT,flip=0,msKey='',chain=Promise.resolve(),pend=[];
+const dbgEl=$('#dbg'),logs=[];
+function log(t){logs.push(t);if(logs.length>6)logs.shift();dbgEl.textContent=logs.join('\n')}
 
 const send=o=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))};
 const fmt=ms=>{ms=Math.max(0,Math.floor(ms/1000));return Math.floor(ms/60)+':'+String(ms%60).padStart(2,'0')};
@@ -151,7 +155,10 @@ function tuneOpus(sdp){
 async function startRtc(){
   closeRtc();
   if(!stream){stream=new MediaStream();audio.srcObject=stream}
+  pend=[];
   pc=new RTCPeerConnection({iceServers:[]});
+  pc.oniceconnectionstatechange=()=>log('iPhone ice: '+pc.iceConnectionState);
+  pc.onicegatheringstatechange=()=>log('iPhone gathering: '+pc.iceGatheringState);
   pc.ontrack=e=>{
     stream.addTrack(e.track);
     try{e.receiver.jitterBufferTarget=0}catch{}
@@ -161,12 +168,16 @@ async function startRtc(){
   pc.onicecandidate=e=>{if(e.candidate)send({t:'ice',c:e.candidate})};
   pc.onconnectionstatechange=()=>{
     const s=pc&&pc.connectionState;
+    log('iPhone koneksi: '+s);
     if(s==='connected')ui('live');
     else if(s==='disconnected')ui('retry');
     else if(s==='failed'){ui('retry');setTimeout(()=>{if(want&&ws&&ws.readyState===1)startRtc()},1000)}
   };
   ui('connecting');
   send({t:'hello'});
+  log('hello dikirim');
+  const mine=pc;
+  setTimeout(()=>{if(pc===mine&&pc&&!pc.remoteDescription)log('4 detik, belum ada offer dari Android')},4000);
 }
 function closeRtc(){
   if(pc){send({t:'bye'});pc.close();pc=null}
@@ -188,19 +199,31 @@ function watchStats(){
 /* ---------- signaling ---------- */
 function connect(){
   ws=new WebSocket('ws://'+location.host+'/ws');
-  ws.onopen=()=>{ui('idle');if(want)startRtc()};
+  ws.onopen=()=>{log('ws terbuka');ui('idle');if(want)startRtc()};
   ws.onclose=()=>{closeRtc();meta=null;setArt(null);ui('offline');setTimeout(connect,1500)};
-  ws.onmessage=async e=>{
+  ws.onmessage=e=>{
     const m=JSON.parse(e.data);
     if(m.t==='meta')return applyMeta(m);
-    if(!pc)return;
-    if(m.t==='offer'){
-      await pc.setRemoteDescription({type:'offer',sdp:m.sdp});
-      const a=await pc.createAnswer();a.sdp=tuneOpus(a.sdp);
-      await pc.setLocalDescription(a);
-      send({t:'answer',sdp:a.sdp});
-    }else if(m.t==='ice'){try{await pc.addIceCandidate(m.c)}catch{}}
+    if(m.t==='dbg')return log(m.m);
+    chain=chain.then(()=>signal(m)).catch(err=>log('error: '+(err&&err.message||err)));
   };
+}
+async function signal(m){
+  if(!pc)return;
+  if(m.t==='offer'){
+    log('offer diterima');
+    await pc.setRemoteDescription({type:'offer',sdp:m.sdp});
+    for(const c of pend.splice(0)){try{await pc.addIceCandidate(c)}catch(err){log('ice gagal: '+err.message)}}
+    const a=await pc.createAnswer();a.sdp=tuneOpus(a.sdp);
+    await pc.setLocalDescription(a);
+    send({t:'answer',sdp:a.sdp});
+    log('answer dikirim');
+  }else if(m.t==='ice'){
+    const p=(m.c.candidate||'').split(' ');
+    log('ice Android: '+(p[4]||'?')+':'+(p[5]||'?')+' '+(p[7]||''));
+    if(!pc.remoteDescription){pend.push(m.c);return}
+    try{await pc.addIceCandidate(m.c)}catch(err){log('ice gagal: '+err.message)}
+  }
 }
 
 btn.onclick=()=>{
@@ -212,6 +235,7 @@ btn.onclick=()=>{
   startRtc();
 };
 
+log('halaman v2 siap');
 ui('offline');
 emptyText();
 connect();
