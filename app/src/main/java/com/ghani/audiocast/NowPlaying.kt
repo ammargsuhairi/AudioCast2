@@ -45,7 +45,7 @@ object NowPlaying {
                     ?: m.getBitmap(MediaMetadata.METADATA_KEY_ART)
                     ?: m.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
                 val key = "$title|$artist|$album|${bmp != null}"
-                if (key != artKey) { artKey = key; art = bmp?.let { encode(it) } }
+                if (key != artKey) { artKey = key; art = try { bmp?.let { encode(it) } } catch (e: Exception) { null } }
             }
             if (s != null) {
                 playing = s.state == PlaybackState.STATE_PLAYING || s.state == PlaybackState.STATE_BUFFERING
@@ -54,7 +54,7 @@ object NowPlaying {
                 speed = if (s.playbackSpeed > 0f) s.playbackSpeed else 1f
             } else playing = false
         }
-        onChange?.invoke()
+        try { onChange?.invoke() } catch (_: Exception) {}
     }
 
     @Synchronized
