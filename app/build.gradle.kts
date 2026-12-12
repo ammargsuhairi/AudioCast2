@@ -22,7 +22,7 @@ android {
 
 dependencies {
     // Cek versi terbaru di Maven Central: io.github.webrtc-sdk:android
-    implementation("io.github.webrtc-sdk:android:125.6422.06")
+    implementation("io.github.webrtc-sdk:android:137.7151.05")
     implementation("org.nanohttpd:nanohttpd-websocket:2.3.1")
     implementation("androidx.core:core-ktx:1.13.1")
 }
