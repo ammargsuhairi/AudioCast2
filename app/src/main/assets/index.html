@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827">
+<title>Audiocast</title>
+<style>
+:root{--ink:#f4f1ec;--dim:rgba(244,241,236,.62);--accent:#a9c4f0;--base:#101827}
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%;background:var(--base);color:var(--ink);font-family:ui-rounded,"SF Pro Rounded",-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+body{overflow:hidden}
+.bg{position:fixed;inset:-25%;background-size:cover;background-position:center;filter:blur(60px) saturate(1.35) brightness(.5);opacity:0;transition:opacity .8s ease}
+.bg.on{opacity:1}
+.shade{position:fixed;inset:0;background:linear-gradient(to bottom,rgba(10,14,24,.1),rgba(10,14,24,.72))}
+main{position:relative;height:100dvh;max-width:520px;margin:0 auto;display:flex;flex-direction:column;padding:calc(env(safe-area-inset-top) + 22px) 26px calc(env(safe-area-inset-bottom) + 22px)}
+.art{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+.frame{height:100%;max-width:100%;aspect-ratio:1/1;border-radius:22px;overflow:hidden;background:rgba(255,255,255,.08);box-shadow:0 34px 60px -24px rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;color:var(--ink)}
+.frame img{width:100%;height:100%;object-fit:cover;display:block}
+.meta{padding-top:24px}
+h1{font-size:clamp(24px,7vw,31px);line-height:1.15;font-weight:700;letter-spacing:-.01em;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.artist{margin-top:6px;font-size:18px;color:var(--dim);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.src{margin-top:4px;font-size:14px;color:var(--dim);opacity:.8;min-height:1.2em}
+.bar{margin-top:18px;height:4px;border-radius:2px;background:rgba(255,255,255,.18);overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent);border-radius:2px}
+.times{display:flex;justify-content:space-between;margin-top:8px;font-size:13px;color:var(--dim);font-variant-numeric:tabular-nums}
+button{display:block;width:100%;height:58px;margin-top:22px;border:0;border-radius:29px;font:inherit;font-size:17px;font-weight:650;background:var(--ink);color:#101827;-webkit-tap-highlight-color:transparent}
+button.stop{background:rgba(255,255,255,.14);color:var(--ink)}
+button:disabled{opacity:.5}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.status{display:flex;align-items:center;gap:9px;margin-top:14px;font-size:14px;color:var(--dim)}
+.dot{width:9px;height:9px;border-radius:50%;background:#7a8499;flex:none}
+.dot.ok{background:var(--accent)}
+.dot.bad{background:#e0866f}
+#lat{margin-left:auto;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){.bg{transition:none}}
+</style>
+</head>
+<body>
+<div class="bg" id="bg0"></div><div class="bg" id="bg1"></div><div class="shade"></div>
+<main>
+  <div class="art"><div class="frame">
+    <img id="img" alt="Sampul album" hidden>
+    <svg id="ph" viewBox="0 0 24 24" width="34%" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" style="opacity:.35" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>
+  </div></div>
+  <div class="meta">
+    <h1 id="title">Menunggu Android</h1>
+    <p class="artist" id="artist"></p>
+    <p class="src" id="src"></p>
+    <div class="bar" id="bar" hidden><i id="fill"></i></div>
+    <div class="times" id="times" hidden><span id="tc">0:00</span><span id="td"></span></div>
+  </div>
+  <button id="btn" disabled>Dengarkan</button>
+  <div class="status"><i class="dot" id="dot"></i><span id="st"></span><span id="lat" title="Perkiraan tunda di sisi penerima"></span></div>
+</main>
+<audio id="audio" playsinline></audio>
+<script>
+const $=s=>document.querySelector(s);
+const audio=$('#audio'),btn=$('#btn'),dot=$('#dot'),stText=$('#st'),lat=$('#lat');
+const T=$('#title'),A=$('#artist'),S=$('#src'),img=$('#img'),ph=$('#ph'),fill=$('#fill'),tc=$('#tc'),td=$('#td'),bar=$('#bar'),times=$('#times');
+const bgs=[$('#bg0'),$('#bg1')];
+let ws,pc,stream,want=false,meta=null,state='offline',statsT,flip=0,msKey='';
+
+const send=o=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))};
+const fmt=ms=>{ms=Math.max(0,Math.floor(ms/1000));return Math.floor(ms/60)+':'+String(ms%60).padStart(2,'0')};
+
+/* ---------- tampilan ---------- */
+function ui(s){
+  state=s;
+  const M={
+    offline:['Belum tersambung ke Android','bad','Dengarkan',true],
+    idle:['Tersambung ke Android','ok','Dengarkan',false],
+    connecting:['Menyambungkan suara','','Menyambung',true],
+    live:['Mendengarkan','ok','Berhenti',false],
+    retry:['Suara terputus, mencoba lagi','bad','Berhenti',false],
+    tap:['Safari butuh satu ketukan lagi','','Ketuk untuk memutar',false]
+  }[s];
+  stText.textContent=M[0];dot.className='dot '+M[1];btn.textContent=M[2];btn.disabled=M[3];
+  btn.classList.toggle('stop',s==='live'||s==='retry');
+  if(s==='live')watchStats();else{clearInterval(statsT);lat.textContent=''}
+  if(!meta)emptyText();
+}
+function emptyText(){
+  const off=state==='offline';
+  T.textContent=off?'Menunggu Android':'Belum ada lagu';
+  A.textContent=off?'Sambungkan iPhone ke hotspot Android, lalu mulai Audiocast di sana.':'Putar musik di Android, judulnya akan muncul di sini.';
+  S.textContent='';
+  bar.hidden=times.hidden=true;
+}
+function setArt(url){
+  if(!url){
+    img.hidden=true;ph.hidden=false;img.dataset.u='';
+    bgs.forEach(b=>b.classList.remove('on'));
+    document.documentElement.style.setProperty('--accent','#a9c4f0');
+    return;
+  }
+  if(img.dataset.u===url)return;
+  img.dataset.u=url;
+  img.onload=()=>{img.hidden=false;ph.hidden=true;accentFrom(img)};
+  img.src=url;
+  flip^=1;
+  bgs[flip].style.backgroundImage='url('+url+')';
+  bgs[flip].classList.add('on');
+  bgs[flip^1].classList.remove('on');
+}
+function accentFrom(im){
+  try{
+    const c=document.createElement('canvas');c.width=c.height=16;
+    const x=c.getContext('2d');x.drawImage(im,0,0,16,16);
+    const d=x.getImageData(0,0,16,16).data;let r=0,g=0,b=0,n=0;
+    for(let i=0;i<d.length;i+=4){r+=d[i];g+=d[i+1];b+=d[i+2];n++}
+    const m=v=>Math.round(v/n+(255-v/n)*.55);
+    document.documentElement.style.setProperty('--accent',`rgb(${m(r)},${m(g)},${m(b)})`);
+  }catch{}
+}
+function applyMeta(m){
+  if(!m.active){meta=null;setArt(null);emptyText();return}
+  meta={...m,rcv:performance.now()};
+  T.textContent=m.title||'Tanpa judul';
+  A.textContent=m.artist||m.album||'';
+  S.textContent=(m.app?'Dari '+m.app:'')+(m.playing?'':' (dijeda)');
+  if(m.art)setArt('data:image/jpeg;base64,'+m.art);
+  else if(!img.dataset.u||msKey!==m.title+m.artist)setArt(null);
+  const has=m.dur>0;bar.hidden=times.hidden=!has;td.textContent=has?fmt(m.dur):'';
+  lockscreen(m);
+}
+function lockscreen(m){
+  if(!('mediaSession' in navigator))return;
+  const k=m.title+'|'+m.artist+'|'+(m.art?1:0);
+  if(k===msKey)return;msKey=k;
+  navigator.mediaSession.metadata=new MediaMetadata({
+    title:m.title||'',artist:m.artist||'',album:m.album||'',
+    artwork:m.art?[{src:'data:image/jpeg;base64,'+m.art,sizes:'360x360',type:'image/jpeg'}]:[]
+  });
+}
+setInterval(()=>{
+  if(!meta||!(meta.dur>0))return;
+  let p=meta.pos+(meta.playing?performance.now()-meta.rcv:0);
+  p=Math.min(Math.max(p,0),meta.dur);
+  fill.style.width=(p/meta.dur*100)+'%';tc.textContent=fmt(p);
+},200);
+
+/* ---------- WebRTC ---------- */
+function tuneOpus(sdp){
+  const m=sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/);if(!m)return sdp;
+  const pt=m[1],line=`a=fmtp:${pt} minptime=10;useinbandfec=0;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=160000`;
+  const re=new RegExp('a=fmtp:'+pt+' .*');
+  return re.test(sdp)?sdp.replace(re,line):sdp.replace(m[0],m[0]+'\r\n'+line);
+}
+async function startRtc(){
+  closeRtc();
+  if(!stream){stream=new MediaStream();audio.srcObject=stream}
+  pc=new RTCPeerConnection({iceServers:[]});
+  pc.ontrack=e=>{
+    stream.addTrack(e.track);
+    try{e.receiver.jitterBufferTarget=0}catch{}
+    try{e.receiver.playoutDelayHint=0}catch{}
+    audio.play().catch(()=>ui('tap'));
+  };
+  pc.onicecandidate=e=>{if(e.candidate)send({t:'ice',c:e.candidate})};
+  pc.onconnectionstatechange=()=>{
+    const s=pc&&pc.connectionState;
+    if(s==='connected')ui('live');
+    else if(s==='disconnected')ui('retry');
+    else if(s==='failed'){ui('retry');setTimeout(()=>{if(want&&ws&&ws.readyState===1)startRtc()},1000)}
+  };
+  ui('connecting');
+  send({t:'hello'});
+}
+function closeRtc(){
+  if(pc){send({t:'bye'});pc.close();pc=null}
+  if(stream)stream.getTracks().forEach(t=>stream.removeTrack(t));
+}
+function watchStats(){
+  clearInterval(statsT);
+  statsT=setInterval(async()=>{
+    if(!pc)return;
+    let jb=null,rtt=0;
+    (await pc.getStats()).forEach(s=>{
+      if(s.type==='inbound-rtp'&&s.kind==='audio'&&s.jitterBufferEmittedCount)jb=s.jitterBufferDelay/s.jitterBufferEmittedCount*1000;
+      if(s.type==='candidate-pair'&&s.nominated&&s.currentRoundTripTime!=null)rtt=s.currentRoundTripTime*1000;
+    });
+    if(jb!=null)lat.textContent='sekitar '+Math.round(jb+rtt/2)+' ms';
+  },1000);
+}
+
+/* ---------- signaling ---------- */
+function connect(){
+  ws=new WebSocket('ws://'+location.host+'/ws');
+  ws.onopen=()=>{ui('idle');if(want)startRtc()};
+  ws.onclose=()=>{closeRtc();meta=null;setArt(null);ui('offline');setTimeout(connect,1500)};
+  ws.onmessage=async e=>{
+    const m=JSON.parse(e.data);
+    if(m.t==='meta')return applyMeta(m);
+    if(!pc)return;
+    if(m.t==='offer'){
+      await pc.setRemoteDescription({type:'offer',sdp:m.sdp});
+      const a=await pc.createAnswer();a.sdp=tuneOpus(a.sdp);
+      await pc.setLocalDescription(a);
+      send({t:'answer',sdp:a.sdp});
+    }else if(m.t==='ice'){try{await pc.addIceCandidate(m.c)}catch{}}
+  };
+}
+
+btn.onclick=()=>{
+  if(state==='tap'){audio.play().then(()=>ui('live')).catch(()=>{});return}
+  if(want){want=false;closeRtc();ui('idle');return}
+  want=true;
+  if(!stream){stream=new MediaStream();audio.srcObject=stream}
+  audio.play().catch(()=>{}); /* membuka kunci audio iOS selagi masih dalam ketukan */
+  startRtc();
+};
+
+ui('offline');
+emptyText();
+connect();
+</script>
+</body>
+</html>
