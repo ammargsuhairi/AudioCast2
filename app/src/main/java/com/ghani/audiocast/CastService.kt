@@ -24,18 +24,18 @@ import fi.iki.elonen.NanoWSD
 import fi.iki.elonen.NanoWSD.WebSocket
 import fi.iki.elonen.NanoWSD.WebSocketFrame
 import org.json.JSONObject
-import org.webrtc.AudioSource
-import org.webrtc.AudioTrack
-import org.webrtc.DataChannel
-import org.webrtc.IceCandidate
-import org.webrtc.MediaConstraints
-import org.webrtc.MediaStream
-import org.webrtc.PeerConnection
-import org.webrtc.PeerConnectionFactory
-import org.webrtc.RtpTransceiver
-import org.webrtc.SdpObserver
-import org.webrtc.SessionDescription
-import org.webrtc.audio.JavaAudioDeviceModule
+import livekit.org.webrtc.AudioSource
+import livekit.org.webrtc.AudioTrack
+import livekit.org.webrtc.DataChannel
+import livekit.org.webrtc.IceCandidate
+import livekit.org.webrtc.MediaConstraints
+import livekit.org.webrtc.MediaStream
+import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.PeerConnectionFactory
+import livekit.org.webrtc.RtpTransceiver
+import livekit.org.webrtc.SdpObserver
+import livekit.org.webrtc.SessionDescription
+import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import java.io.IOException
 import java.nio.ByteBuffer
 
@@ -51,6 +51,9 @@ class CastService : Service() {
         const val PORT = 8080
         const val ACTION_STOP = "stop"
         @Volatile var running = false
+        @Volatile var clientConnected = false
+        @Volatile var dropped = false
+        @Volatile var clientName = ""
     }
 
     private var projection: MediaProjection? = null
@@ -84,6 +87,9 @@ class CastService : Service() {
             server = Server().also { it.start(0, false) }
         } catch (e: IOException) { stopSelf(); return START_NOT_STICKY }
         NowPlaying.onChange = { send(NowPlaying.snapshot()) }
+        NowPlaying.onLyrics = { send(NowPlaying.lyricsMessage()) }
+        NowPlaying.onVideo = { send(NowPlaying.videoMessage()) }
+        AppLog.add("Siaran dimulai, server aktif di port $PORT")
         wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "audiocast").apply { acquire() }
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
@@ -94,8 +100,13 @@ class CastService : Service() {
 
     override fun onDestroy() {
         running = false
-        io.shutdownNow()
+        clientConnected = false
+        dropped = false
+        AppLog.add("Siaran dihentikan")
         NowPlaying.onChange = null
+        NowPlaying.onLyrics = null
+        NowPlaying.onVideo = null
+        try { sender.shutdown() } catch (_: Throwable) { }
         closePc()
         server?.stop()
         rec?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
@@ -141,6 +152,7 @@ class CastService : Service() {
             })
             .createAudioDeviceModule()
         factory = PeerConnectionFactory.builder().setAudioDeviceModule(adm).createPeerConnectionFactory()
+        AppLog.add("Mesin WebRTC siap")
     }
 
     @SuppressLint("MissingPermission")
@@ -162,43 +174,32 @@ class CastService : Service() {
             .setAudioFormat(fmt)
             .setBufferSizeInBytes(min * 2)
             .build()
+        AppLog.add("Menangkap audio internal ($rate Hz, $ch kanal)")
         r.startRecording()
         return r
     }
 
-    private var capFailAt = 0L
-
     private fun fillFromPlayback(buf: ByteBuffer, ch: Int, rate: Int, bytes: Int) {
-        try {
-            val now = System.currentTimeMillis()
-            if (rec == null && now - capFailAt < 2000) throw IllegalStateException("menunggu coba lagi")
-            val r = rec ?: makeRecord(rate, ch).also { rec = it }
-            if (scratch.size < bytes) scratch = ByteArray(bytes)
-            val n = maxOf(r.read(scratch, 0, bytes), 0)
-            if (n < bytes) java.util.Arrays.fill(scratch, n, bytes, 0)
-            buf.position(0)
-            buf.put(scratch, 0, bytes)
-        } catch (e: Exception) {
-            // Jangan sampai exception di thread audio WebRTC mematikan aplikasi: kirim hening dan lapor.
-            if (rec == null && System.currentTimeMillis() - capFailAt >= 2000) {
-                capFailAt = System.currentTimeMillis()
-                dbg("capture gagal: ${e.javaClass.simpleName}: ${e.message}")
-            }
-            try { buf.position(0); for (i in 0 until bytes) buf.put(i, 0) } catch (_: Exception) {}
-        }
+        val r = rec ?: makeRecord(rate, ch).also { rec = it }
+        if (scratch.size < bytes) scratch = ByteArray(bytes)
+        val n = maxOf(r.read(scratch, 0, bytes), 0)
+        if (n < bytes) java.util.Arrays.fill(scratch, n, bytes, 0)
+        buf.position(0)
+        buf.put(scratch, 0, bytes)
     }
 
     private fun startPeer() {
         closePc()
-        val f = factory ?: run { dbg("factory null"); return }
+        AppLog.add("Negosiasi WebRTC dimulai")
+        val f = factory ?: return
         val cfg = PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
         val p = f.createPeerConnection(cfg, object : PeerConnection.Observer {
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
-            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) { dbg("android ice: $s") }
+            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) { AppLog.add("ICE: $s") }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
-            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) { dbg("android gathering: $s") }
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {}
             override fun onIceCandidate(c: IceCandidate) {
                 send(JSONObject().put("t", "ice").put("c", JSONObject()
                     .put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex)))
@@ -208,7 +209,7 @@ class CastService : Service() {
             override fun onRemoveStream(s: MediaStream?) {}
             override fun onDataChannel(d: DataChannel?) {}
             override fun onRenegotiationNeeded() {}
-        }) ?: run { dbg("createPeerConnection gagal"); return }
+        }) ?: return
         val cons = MediaConstraints().apply {
             listOf("googEchoCancellation", "googAutoGainControl", "googNoiseSuppression", "googHighpassFilter")
                 .forEach { mandatory.add(MediaConstraints.KeyValuePair(it, "false")) }
@@ -219,12 +220,10 @@ class CastService : Service() {
         pc = p
         p.createOffer(object : Sdp() {
             override fun onCreateSuccess(d: SessionDescription) {
-                p.setLocalDescription(object : Sdp() {
-                    override fun onSetFailure(e: String?) { dbg("setLocal gagal: $e") }
-                }, d)
+                p.setLocalDescription(Sdp(), d)
                 send(JSONObject().put("t", "offer").put("sdp", d.description))
+                AppLog.add("Offer dikirim ke iPhone")
             }
-            override fun onCreateFailure(e: String?) { dbg("createOffer gagal: $e") }
         }, MediaConstraints())
     }
 
@@ -240,26 +239,35 @@ class CastService : Service() {
 
     private fun onSignal(m: JSONObject) {
         when (m.getString("t")) {
-            "hello" -> { dbg("hello diterima"); startPeer() }
-            "answer" -> pc?.setRemoteDescription(object : Sdp() {
-                override fun onSetFailure(e: String?) { dbg("setRemote gagal: $e") }
-            }, SessionDescription(SessionDescription.Type.ANSWER, m.getString("sdp")))
+            "hello" -> startPeer()
+            "answer" -> {
+                pc?.setRemoteDescription(Sdp(), SessionDescription(SessionDescription.Type.ANSWER, m.getString("sdp")))
+                AppLog.add("Answer dari iPhone diterima")
+            }
             "ice" -> m.getJSONObject("c").let {
                 pc?.addIceCandidate(IceCandidate(it.optString("sdpMid"), it.optInt("sdpMLineIndex"), it.getString("candidate")))
             }
             "bye" -> closePc()
+            "ctl" -> NowPlaying.control(m.optString("a"))
+            "cfg" -> {
+                NowPlaying.setProvider(m.optString("p", "auto"))
+                NowPlaying.setVideoEnabled(m.optBoolean("video", true))
+                val n = m.optString("name", "").trim()
+                if (n.isNotEmpty() && n != clientName) { clientName = n; AppLog.add("Perangkat: $n") }
+            }
         }
     }
 
-    private fun dbg(msg: String) = send(JSONObject().put("t", "dbg").put("m", msg))
+    // Kirim lewat thread latar (jaringan di thread utama = NetworkOnMainThreadException)
+    private val sender = java.util.concurrent.Executors.newSingleThreadExecutor()
 
-    private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
-
-    // Socket tidak boleh ditulis dari main thread (NetworkOnMainThreadException), jadi semua kiriman lewat satu thread khusus.
     private fun send(o: JSONObject) {
-        val c = client ?: return
-        val txt = o.toString()
-        try { io.execute { try { c.send(txt) } catch (_: Exception) {} } } catch (_: Exception) {}
+        val text = o.toString()
+        try {
+            sender.execute {
+                try { client?.send(text) } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { }
     }
 
     // ---------- HTTP + signaling ----------
@@ -278,13 +286,27 @@ class CastService : Service() {
         override fun onOpen() {
             client?.let { try { it.close(WebSocketFrame.CloseCode.NormalClosure, "baru", false) } catch (_: IOException) {} }
             client = this
+            clientConnected = true
+            dropped = false
+            AppLog.add("iPhone terhubung")
             send(NowPlaying.snapshot())
+            send(NowPlaying.lyricsMessage())
+            send(NowPlaying.videoMessage())
+            val owner = try { android.provider.Settings.Global.getString(contentResolver, "device_name") } catch (_: Exception) { null }
+                ?: android.os.Build.MODEL
+            send(JSONObject().put("t", "info").put("ver", BuildConfig.VERSION_NAME).put("owner", owner))
         }
         override fun onClose(code: WebSocketFrame.CloseCode?, reason: String?, byRemote: Boolean) {
-            if (client === this) { client = null; closePc() }
+            if (client === this) {
+                client = null
+                closePc()
+                clientConnected = false
+                dropped = true
+                AppLog.add("iPhone terputus")
+            }
         }
         override fun onMessage(m: WebSocketFrame) {
-            try { onSignal(JSONObject(m.textPayload)) } catch (e: Exception) { dbg("error: ${e.javaClass.simpleName}: ${e.message}") }
+            try { onSignal(JSONObject(m.textPayload)) } catch (_: Exception) {}
         }
         override fun onPong(p: WebSocketFrame?) {}
         override fun onException(e: IOException?) {}
